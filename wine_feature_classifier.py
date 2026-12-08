@@ -17,6 +17,19 @@ workbook:
                                     linear peptide, PLUS full a/b/y/immonium
                                     de novo scoring against its own MS
                                     fragment list (composite, tier, q_storey)
+  Sheet 4 "Ion_Evidence"       — ion-level audit trail for each 2-10 AA call
+  Sheet 5 "Nitrogen_Compounds" — every feature with N present/likely or an
+                                    N class (nucleobase, nucleoside, nucleotide,
+                                    DNA/RNA oligo, amino acid (+derivative),
+                                    peptide (+derivative), diketopiperazine,
+                                    biogenic amine), with evidence and level
+  Sheet 6 "Summary_Nitrogen"   — counts per N class and identification level
+
+Nitrogen triage (nitrogen_class.py) runs on EVERY feature after the family
+step. A specific N class with exact-mass + MS2 support replaces the
+mass-window family label (which is weaker evidence); the original label
+is kept in "Family_mass_window". An optional "Formula" column in the input
+makes the N count exact instead of enumerated.
 
 IMPORTANT — classification method and its limits
 ─────────────────────────────────────────────────
@@ -49,8 +62,11 @@ import sys
 import numpy as np
 import pandas as pd
 
-from mass_utils import precursor_neutral, H2O, RESIDUE_MASS
+from mass_utils import precursor_neutral, H2O, RESIDUE_MASS, PROTON
 from linear_denovo import identify_linear_peptide, compositions_for_linear_mass
+from linear_peptide_scoring import DEFAULT_TOL_PPM, DEFAULT_TOL_DA_FLOOR
+from nitrogen_class import (classify_nitrogen, OVERRIDE_CLASSES,
+                            neutral_from_mz, polarity_of)
 
 # ══════════════════════════════════════════════════════════════════════════
 # CONFIGURATION — mass windows for first-pass family triage
@@ -96,11 +112,10 @@ def parse_fragments(frag_string: str) -> tuple[np.ndarray, np.ndarray]:
 
 
 def neutral_mass_from_row(mz: float, adduct: str, charge: int) -> float:
-    """Back-calculate neutral mass from observed m/z, adduct, and charge."""
-    adduct_shift = {
-        "[M+H]+": 1.007276, "[M+Na]+": 22.989218, "[M+NH4]+": 18.033823,
-    }.get(adduct, 1.007276)
-    return mz * charge - charge * adduct_shift
+    """Back-calculate neutral mass from observed m/z, adduct, and charge.
+    Positive ([M+H]+, [M+Na]+, [M+NH4]+, [M+K]+) and negative ([M-H]-,
+    [M+Cl]-, [M+HCOO]-) adducts; unknown adducts fall back to [M+H]+."""
+    return neutral_from_mz(mz, adduct, charge)
 
 
 def plausible_peptide_aa_range(neutral_mass: float) -> tuple[int, int] | None:
@@ -137,7 +152,10 @@ def classify_family(mz: float, adduct: str, charge: int, ccs: float,
                      max_perms_per_composition: int = 15,
                      max_compositions: int = 15,
                      n_decoys: int = 15,
-                     tol: float = 0.02) -> tuple[str, float, tuple | None, list]:
+                     tol: float = 0.02,
+                     tol_ppm: float = DEFAULT_TOL_PPM,
+                     tol_da_floor: float = DEFAULT_TOL_DA_FLOOR,
+                     ) -> tuple[str, float, tuple | None, list]:
     """
     First-pass family triage for one feature. Tiered strategy:
       1. 2-10 AA: requires BOTH a matching precursor-mass composition AND
@@ -158,10 +176,16 @@ def classify_family(mz: float, adduct: str, charge: int, ccs: float,
     aa_range = plausible_peptide_aa_range(neutral_mass)
 
     if (2 * MIN_RESIDUE + H2O <= neutral_mass <= PEPTIDE_MAX_AA * MAX_RESIDUE + H2O
-            and len(mz_obs) > 0):
+            and len(mz_obs) > 0 and polarity_of(adduct) == "pos"):
+        # b/y scoring assumes a protonated precursor: pass the [M+H]+
+        # equivalent so [M+Na]+ / [M+NH4]+ features are searched at the
+        # right neutral mass (previously the raw adduct m/z was used).
+        z = abs(int(charge)) or 1
+        mh_equiv = (neutral_mass + z * PROTON) / z
         candidates = identify_linear_peptide(
-            mz_obs, int_obs, mz, charge=charge,
+            mz_obs, int_obs, mh_equiv, charge=z,
             n_min=PEPTIDE_MIN_AA, n_max=PEPTIDE_MAX_AA, tol=tol,
+            tol_ppm=tol_ppm, tol_da_floor=tol_da_floor,
             min_score=0.10, n_decoys=n_decoys, fdr_alpha=0.05,
             max_perms_per_composition=max_perms_per_composition,
             max_compositions=max_compositions,
@@ -196,18 +220,24 @@ def classify_family(mz: float, adduct: str, charge: int, ccs: float,
 def process_feature_table(input_path: str, output_path: str,
                            n_decoys: int = 15, tol: float = 0.02,
                            max_perms_per_composition: int = 15,
-                           max_compositions: int = 15) -> None:
+                           max_compositions: int = 15,
+                           tol_ppm: float = DEFAULT_TOL_PPM,
+                           tol_da_floor: float = DEFAULT_TOL_DA_FLOOR,
+                           nitrogen: bool = True) -> None:
     df = pd.read_excel(input_path, sheet_name="Features")
 
     families, neutral_masses, aa_ranges = [], [], []
     candidates_by_feature: dict[str, list] = {}
+    n_rows: list[dict] = []
+    mass_window_families: list[str] = []
 
     for i, row in df.iterrows():
         mz = float(row["m/z"])
         adduct = row["Adduct"]
         charge = int(row["Charge"])
-        ccs = float(row["CCS_A2"])
+        ccs = float(row["CCS_A2"]) if "CCS_A2" in row and pd.notna(row["CCS_A2"]) else np.nan
         mz_obs, int_obs = parse_fragments(row.get("MS_Fragments (mz:intensity)", ""))
+        ccs = ccs if np.isfinite(ccs) else np.nan
 
         print(f"  classifying {row['Feature_ID']} ({i+1}/{len(df)})...", flush=True)
         fam, nm, aar, candidates = classify_family(
@@ -215,7 +245,21 @@ def process_feature_table(input_path: str, output_path: str,
             max_perms_per_composition=max_perms_per_composition,
             max_compositions=max_compositions,
             n_decoys=n_decoys, tol=tol,
+            tol_ppm=tol_ppm, tol_da_floor=tol_da_floor,
         )
+        mass_window_families.append(fam)
+        if nitrogen:
+            pep_seq = (candidates[0].sequence if fam == "Peptide_2-10AA" and candidates
+                       else None)
+            formula = row.get("Formula") if "Formula" in df.columns else None
+            nres = classify_nitrogen(nm, adduct, charge, mz_obs, int_obs,
+                                     formula=formula if isinstance(formula, str) else None,
+                                     peptide_seq=pep_seq)
+            n_rows.append(nres)
+            # A specific N class with exact-mass (+MS2) evidence is stronger
+            # than a mass-window guess -> replace the family label.
+            if fam != "Peptide_2-10AA" and nres["N_class"] in OVERRIDE_CLASSES:
+                fam = nres["N_class"]
         families.append(fam)
         neutral_masses.append(round(nm, 4))
         aa_ranges.append(aar)
@@ -225,6 +269,10 @@ def process_feature_table(input_path: str, output_path: str,
     df["Predicted_family"] = families
     df["Neutral_mass_calc"] = neutral_masses
     df["Plausible_AA_range"] = [f"{a[0]}-{a[1]}" if a else "" for a in aa_ranges]
+    df["Family_mass_window"] = mass_window_families
+    if nitrogen:
+        ndf = pd.DataFrame(n_rows, index=df.index)
+        df = pd.concat([df, ndf], axis=1)
 
     # ── Sheet 1: family summary ─────────────────────────────────────────
     summary = (
@@ -245,7 +293,7 @@ def process_feature_table(input_path: str, output_path: str,
     # ── Sheet 3: 2-10 AA peptides — reuse scoring already done during
     #    classification (classify_family had to score these to decide the
     #    family, so there's no need to run identify_linear_peptide again) ──
-    pep_df = df[df["Predicted_family"] == "Peptide_2-10AA"].copy()
+    pep_df = df[df["Family_mass_window"] == "Peptide_2-10AA"].copy()
     from linear_peptide_scoring import confidence_tier
 
     scored_rows = []
@@ -301,10 +349,33 @@ def process_feature_table(input_path: str, output_path: str,
         mz_obs, int_obs = parse_fragments(row.get("MS_Fragments (mz:intensity)", ""))
         if len(mz_obs) == 0:
             continue
-        for ion_row in ion_evidence_table(mz_obs, int_obs, top.sequence, tol=tol, charge=1):
+        for ion_row in ion_evidence_table(mz_obs, int_obs, top.sequence,
+                                          tol_ppm=tol_ppm, tol_da_floor=tol_da_floor, charge=1):
             evidence_rows.append({"Feature_ID": fid, "Sequence": top.sequence, **ion_row})
 
     ion_evidence_df = pd.DataFrame(evidence_rows)
+
+    # ── Sheets 5-6: nitrogen compounds ──────────────────────────────────
+    n_df = pd.DataFrame()
+    n_summary = pd.DataFrame()
+    if nitrogen:
+        n_cols = ["Feature_ID", "RT_min", "m/z", "Adduct", "Charge", "Neutral_mass_calc",
+                  "Predicted_family", "Family_mass_window", "Polarity",
+                  "N_status", "N_frac_formulas", "N_formula_candidates", "Best_formula",
+                  "Best_formula_ppm", "N_count_best", "N_parity", "N_source",
+                  "N_class", "N_subclass", "N_candidate", "N_level", "N_mass_error_ppm",
+                  "N_evidence", "N_alternatives"]
+        mask = (df["N_class"] != "") | df["N_status"].isin(["present", "likely"])
+        n_df = df.loc[mask, [c for c in n_cols if c in df.columns]].copy()
+        lvl_order = {"2b": 0, "3": 1, "4": 2, "": 3}
+        n_df = n_df.sort_values(["N_class", "N_level", "RT_min"],
+                                key=lambda s: s.map(lvl_order) if s.name == "N_level" else s)
+        if len(n_df):
+            n_summary = (n_df.assign(N_class=n_df["N_class"].replace("", "N (no class)"))
+                         .pivot_table(index="N_class", columns="N_level", values="Feature_ID",
+                                      aggfunc="count", fill_value=0))
+            n_summary["Total"] = n_summary.sum(axis=1)
+            n_summary = n_summary.sort_values("Total", ascending=False).reset_index()
 
     # ── Write multi-sheet workbook ───────────────────────────────────────
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
@@ -312,6 +383,9 @@ def process_feature_table(input_path: str, output_path: str,
         oligo_df.to_excel(writer, sheet_name="Oligopeptides_gt50AA", index=False)
         pep_results_df.to_excel(writer, sheet_name="Peptides_2to10AA", index=False)
         ion_evidence_df.to_excel(writer, sheet_name="Ion_Evidence", index=False)
+        if nitrogen:
+            n_df.to_excel(writer, sheet_name="Nitrogen_Compounds", index=False)
+            n_summary.to_excel(writer, sheet_name="Summary_Nitrogen", index=False)
 
     # ── Console report ───────────────────────────────────────────────────
     print(f"Processed {len(df)} features from {input_path}\n")
@@ -322,6 +396,10 @@ def process_feature_table(input_path: str, output_path: str,
     if len(pep_results_df) > 0:
         tier_counts = pep_results_df["Tier"].value_counts()
         print(f"  Confidence tier breakdown:\n{tier_counts.to_string()}")
+    if nitrogen:
+        print(f"\nNitrogen compounds: {len(n_df)} feature(s)")
+        if len(n_summary):
+            print(n_summary.to_string(index=False))
     print(f"\nResults written to: {output_path}")
 
 

@@ -12,12 +12,25 @@
 
 ## 🩹 Changelog
 
-**[Unreleased] — ppm-scaled ion matching tolerance**
+**[Unreleased] — nitrogen-compound triage (`nitrogen_class.py`) + ppm wiring completed**
+
+- **New module `nitrogen_class.py`**, run on every feature after the family step. It answers two questions:
+  1. *Does the compound contain N?* CHNOPS formula enumeration on the neutral mass (5 ppm, Seven-Golden-Rules-style filters), or the exact N count when the input has an optional `Formula` column. Reported as `N_status` (present / likely / possible / absent) plus N parity (nitrogen rule).
+  2. *What kind of N compound is it?* Nucleobase · Nucleoside (RNA/DNA) · Nucleotide (RNA/DNA; NMP/NDP/NTP/cNMP) · Oligonucleotide (DNA/RNA, 2–6 nt) · Amino acid (20 + Orn, citrulline, GABA, pGlu, Hyp, taurine) · Amino-acid derivative (N-acetyl, N-methyl ×1–3, Amadori) · Peptide · Peptide derivative (pyroGlu, N-acetyl, Amadori, Met-ox) · Diketopiperazine · Biogenic amine · `N_compound_unclassified`.
+  - Evidence is exact mass **plus diagnostic MS2**: BH₂⁺/[B−H]⁻ base ions, neutral loss of ribose (132.0423) / deoxyribose (116.0473) / their phosphates (212.0086 / 196.0137), H₃PO₄/HPO₃, PO₃⁻/H₂PO₄⁻, residue-mass ladders for oligos, HCOOH/NH₃ losses for amino acids, NH₃ loss for amines, immonium ions for DKPs. Each call gets an identification level: **2b** (mass + diagnostic MS2), **3** (tentative), **4** (formula only).
+  - Peptide derivatives need ≥ 2 matched ions **that carry the mass shift** (or a diagnostic marker) and must explain the spectrum ≥ 10 points better than any unmodified peptide of the same mass — y-ion sharing alone does not make a derivative call.
+  - N-terminal Glu peptides with 130.0499 / −129.0426 are flagged *"gamma-Glu possible"*, not reclassified: the same ions are the b1 / y(n−1) of an α-linked Glu.
+  - A specific N class replaces the mass-window family label (stronger evidence); the original label is kept in `Family_mass_window`. New sheets `Nitrogen_Compounds` and `Summary_Nitrogen`; the web app shows both.
+  - Self-test with synthetic diagnostic spectra for every class: `python nitrogen_class.py` (`--make-example` also writes `Nitrogen_Example.xlsx`, same input layout).
+- **ppm wiring completed:** `linear_denovo.identify_linear_peptide()` and both call sites in `wine_feature_classifier.py` now pass `tol_ppm`/`tol_da_floor` to fragment matching (`tol` in Da is kept only for the precursor composition search). This also fixes a crash on the current `main` (`score_spectrum_vs_linear() got an unexpected keyword argument 'tol'`).
+- **Adduct fix:** the 2-10 AA tier now searches at the [M+H]⁺-equivalent of the neutral mass, so `[M+Na]+`/`[M+NH4]+` features are no longer searched at the wrong mass. Negative-mode adducts (`[M-H]-`, `[M+Cl]-`, `[M+HCOO]-`) are accepted; b/y peptide scoring is skipped for them (positive-mode ion series).
+
+**Previous — ppm-scaled ion matching tolerance**
 
 Fixes the issue flagged below under *Known limitations* ("Fixed Da tolerance, not ppm-scaled"), caught via the `Ion_Evidence` sheet: a MEDIUM-tier call had several ions matching only at 21–27 ppm error while still passing the old flat 0.02 Da window — far looser than the sub-1 ppm seen on HIGH-tier calls, because a flat Da tolerance is simultaneously too loose at high mass and too tight at low mass.
 
 - `linear_peptide_scoring.py`: `score_spectrum_vs_linear()` and `ion_evidence_table()` now take `tol_ppm` (default 15) and `tol_da_floor` (default 0.008 Da, protecting low-mass immonium ions from an unrealistically tight ppm window) instead of a single flat `tol` in Da. `Ion_Evidence` output gains a `match_window_Da` column showing the actual per-ion window used, so a borderline call is visible directly in the sheet.
-- **Status: partial.** The scoring/evidence module itself is fixed and independently testable (see its `__main__` self-test, which now includes a +20 ppm shift demo). The caller wiring is **not yet updated**: `wine_feature_classifier.py`'s two call sites (`classify_family()` → `identify_linear_peptide()`, and `process_feature_table()` → `ion_evidence_table()`) still pass a flat `tol=tol` and need to thread `tol_ppm`/`tol_da_floor` through instead. Whether `linear_denovo.py`'s `identify_linear_peptide()` does its own separate ion matching internally (and would need the same fix) hasn't been checked yet. **End-to-end pipeline behavior is unchanged until both of those are done.**
+- Caller wiring completed in the release above.
 
 ---
 
@@ -114,7 +127,7 @@ Opens at `http://localhost:8501`.
 
 ## 🚀 Deploying your own instance
 
-1. Push `streamlit_app.py`, `requirements.txt`, `wine_feature_classifier.py`, `linear_denovo.py`, `mass_utils.py`, and `linear_peptide_scoring.py` to this repo
+1. Push `streamlit_app.py`, `requirements.txt`, `wine_feature_classifier.py`, `linear_denovo.py`, `mass_utils.py`, `linear_peptide_scoring.py`, and `nitrogen_class.py` to this repo
 2. Go to [share.streamlit.io](https://share.streamlit.io), sign in with GitHub, click **New app**
 3. Point it at this repo, branch `main`, file `streamlit_app.py`
 4. Deploy — you'll get a permanent URL (e.g. `314olamda-winefeaturetriage.streamlit.app`)
@@ -129,7 +142,8 @@ Opens at `http://localhost:8501`.
 | `mass_utils.py`                            | Pyteomics-backed mass/ion layer (shared with WineLinearPep)                                                                                               |
 | `linear_peptide_scoring.py`                | `score_spectrum_vs_linear()` — a/b/y/immonium coverage scoring (shared with WineLinearPep). **Now ppm-scaled (`tol_ppm`/`tol_da_floor`) — see Changelog.** |
 | `linear_denovo.py`                         | Composition search + target-decoy FDR pipeline (shared with WineLinearPep, includes two performance fixes — see below)                                    |
-| `wine_feature_classifier.py`               | **This repo's core tool** — family triage + Sheet 1/2/3 workbook generation                                                                               |
+| `wine_feature_classifier.py`               | **This repo's core tool** — family triage + nitrogen triage + results workbook generation                                                                  |
+| `nitrogen_class.py`                        | N presence (formula enumeration / given formula) and N class: nucleobase, nucleoside, nucleotide, DNA/RNA oligo, amino acid (+derivative), peptide (+derivative), DKP, biogenic amine |
 | `generate_template.py`                     | Synthetic unannotated feature table generator, for testing without real data                                                                              |
 | `streamlit_app.py`                         | Web UI — upload, run, download, no local Python needed (see **Try it online** above)                                                                      |
 | `requirements.txt`                         | Dependencies for Streamlit Cloud deployment                                                                                                               |
@@ -146,10 +160,11 @@ The tool expects an Excel file with a sheet named `Features` and these columns:
 | `Feature_ID`                  | Unique identifier                                                        |
 | `RT_min`                      | Retention time, minutes                                                  |
 | `m/z`                         | Observed m/z                                                             |
-| `Adduct`                      | `[M+H]+`, `[M+Na]+`, or `[M+NH4]+`                                       |
+| `Adduct`                      | `[M+H]+`, `[M+Na]+`, `[M+NH4]+`, `[M+K]+`, `[M-H]-`, `[M+Cl]-`, `[M+HCOO]-` |
 | `Charge`                      | Charge state                                                             |
 | `CCS_A2`                      | Collision cross-section, Å²                                              |
 | `MS_Fragments (mz:intensity)` | Semicolon-separated `mz:intensity` pairs, e.g. `44.049:1000;72.045:5000` |
+| `Formula` *(optional)*        | Molecular formula if known (e.g. from MS-DIAL/SIRIUS); makes the N count exact |
 
 No `Compound_name`, `Sequence_peptide`, or annotation columns are expected or used — this tool is designed for **pre-annotation** triage.
 
@@ -162,6 +177,8 @@ No `Compound_name`, `Sequence_peptide`, or annotation columns are expected or us
 | **Summary\_Families**     | Feature count and % of total per predicted family (Pesticide, Lipid, Polysaccharide, Sugar, Protein, Peptide\_11-50AA, Oligopeptide\_>50AA, Peptide\_2-10AA)                |
 | **Oligopeptides\_gt50AA** | Features consistent with a linear peptide >50 AA — flagged, not scored (outside this tool's fragment-scoring scope)                                                         |
 | **Peptides\_2to10AA**     | Every feature confirmed as a 2-10 AA peptide by fragment evidence, with top candidate sequence, composite score, confidence tier, `q_storey`, and isobaric-tie flags        |
+| **Nitrogen\_Compounds**   | Every feature with N present/likely or an N class: `N_status`, fraction of candidate formulas with N, best formula (ppm), N parity, `N_class`, `N_candidate`, `N_level` (2b/3/4), mass error, the MS2 evidence used and isobaric alternatives (e.g. adenosine / deoxyguanosine, AMP / dGMP) |
+| **Summary\_Nitrogen**     | Feature counts per N class × identification level |
 | **Ion\_Evidence**         | The audit trail behind each score: one row per a/b/y/immonium ion checked for every top candidate — theoretical m/z, observed m/z, Δ Da, Δ ppm, **match window (Da)**, intensity, and matched/not |
 
 The web app also displays `Ion_Evidence` inline as an expandable table per feature, so you can see exactly why a sequence was called before downloading anything.
@@ -174,7 +191,7 @@ Family triage for pesticide/lipid/sugar/polysaccharide/protein uses **mass-windo
 
 The 2-10 AA peptide tier is stricter: a feature is only called `Peptide_2-10AA` if its **fragment ions actually support** a b/y/a/immonium composite score ≥ 0.40 — a matching precursor mass alone is not sufficient. This was a real bug caught during development: at masses in the 700-1500 Da range, hundreds to thousands of amino-acid compositions can match a given mass within 0.02 Da purely by coincidence, so mass-only classification mislabeled sugars and lipids as peptides. Requiring fragment-supported scoring above threshold fixed this.
 
-**Validated accuracy** (synthetic test set, 77 features): **100% precision**, **~12% recall** on 2-10 AA calls. The precision means every call the tool makes is trustworthy; the recall gap is a direct consequence of runtime caps (`max_compositions=15`, `max_perms_per_composition=15`) needed for interactive use — see **Scaling for production** below. Every call's reasoning is auditable via the `Ion_Evidence` sheet / in-app expander (see Output section above) — nothing is a black-box score. *(Note: this accuracy figure predates the ppm-tolerance patch above and hasn't been re-measured against it yet — worth re-running once the caller wiring is updated.)*
+**Validated accuracy** (synthetic test set, 77 features): **100% precision**, **~12% recall** on 2-10 AA calls. The precision means every call the tool makes is trustworthy; the recall gap is a direct consequence of runtime caps (`max_compositions=15`, `max_perms_per_composition=15`) needed for interactive use — see **Scaling for production** below. Every call's reasoning is auditable via the `Ion_Evidence` sheet / in-app expander (see Output section above) — nothing is a black-box score. *(Re-measured after the ppm wiring + adduct fix on a freshly generated template (`generate_template.py`, seed 42): 8 of 17 true 2-10 AA peptides called (≈47 % recall), 8/8 correct family (100 % precision); 6/8 with the exact sequence up to I/L, the other 2 mass-equivalent alternatives (N ↔ GG isobaric; W ↔ GE within the 0.02 Da precursor window). The nitrogen layer made no false derivative calls on that set.)*
 
 ---
 
@@ -209,7 +226,11 @@ Found and fixed while building this tool — both are real algorithmic issues, n
 - **Recall vs. runtime tradeoff** (see Scaling for production above).
 - **I/L isobaric ambiguity** is reported, not resolved — expect tied top candidates when a composition contains I or L. Disambiguation requires orthogonal evidence (retention time, ion mobility 1/K₀, chemical derivatization). *Note: the feature table already carries a `CCS_A2` column that isn't currently used anywhere in `classify_family()` or scoring — a natural next step toward resolving this, not yet implemented.*
 - **Non-peptide family triage is heuristic**, not a confirmed identification — treat `Summary_Families` as a first-pass overview to prioritize what needs real spectral library confirmation, not a final annotation.
-- ~~**Fixed Da tolerance, not ppm-scaled.**~~ **Partially fixed — see Changelog above.** `linear_peptide_scoring.py` now uses `tol_ppm`/`tol_da_floor`; `wine_feature_classifier.py`'s call sites and `linear_denovo.py`'s internal matching (if any) still need updating before this is a pipeline-wide fix. Until then, still check `delta_ppm` / the new `match_window_Da` column in `Ion_Evidence` manually for borderline calls.
+- ~~**Fixed Da tolerance, not ppm-scaled.**~~ **Fixed pipeline-wide** — see Changelog.
+- **N presence from mass alone is weak above ~500 Da**: at 5 ppm most masses admit N-containing formulas, so `N_status = likely/present` there is a flag, not proof (`N_compound_unclassified`, level 4). Supply a `Formula` column (or isotope-checked formulas from SIRIUS/MS-DIAL) for a firm answer.
+- **Nucleic-acid isobars** are not separable by mass: adenosine = deoxyguanosine, AMP residue = dGMP residue. MS2 base ions decide when present; otherwise both are listed in `N_alternatives`.
+- **gamma- vs alpha-Glu peptides** cannot be told apart by these MS2 markers (flag only).
+- **Oligonucleotides** are limited to 2–6 nt, 5'-OH or 5'-P, singly charged; longer DNA/RNA fragments need a dedicated (multiply-charged, negative-mode) search.
 
 ---
 

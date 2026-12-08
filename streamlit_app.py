@@ -184,6 +184,32 @@ if uploaded_file is not None:
             summary_df = pd.read_excel(io.BytesIO(result_bytes), sheet_name="Summary_Families")
             st.dataframe(summary_df, use_container_width=True)
 
+            # Nitrogen compounds: nucleobases/nucleosides/nucleotides, DNA/RNA
+            # oligos, amino acids (+derivatives), peptides (+derivatives), DKPs,
+            # biogenic amines — with identification level and evidence
+            try:
+                n_sum = pd.read_excel(io.BytesIO(result_bytes), sheet_name="Summary_Nitrogen")
+                n_tab = pd.read_excel(io.BytesIO(result_bytes), sheet_name="Nitrogen_Compounds")
+            except ValueError:
+                n_sum, n_tab = pd.DataFrame(), pd.DataFrame()
+            if len(n_tab) > 0:
+                st.subheader("Nitrogen-containing compounds")
+                st.caption(
+                    "N presence from CHNOPS formula enumeration (or the optional "
+                    "'Formula' column), then class by exact mass + diagnostic MS2 "
+                    "(base ions, (deoxy)ribose(-phosphate) losses, immonium/HCOOH "
+                    "loss, b/y ions carrying a modification). Levels: 2b = mass + "
+                    "diagnostic MS2, 3 = tentative, 4 = formula only."
+                )
+                st.dataframe(n_sum, use_container_width=True, hide_index=True)
+                show = n_tab[n_tab["N_class"].fillna("") != "N_compound_unclassified"]
+                st.dataframe(
+                    show[[c for c in ["Feature_ID", "RT_min", "m/z", "Adduct", "N_class",
+                                      "N_candidate", "N_level", "N_mass_error_ppm",
+                                      "N_evidence", "N_alternatives"] if c in show.columns]],
+                    use_container_width=True, hide_index=True,
+                )
+
             # Ion-level evidence: WHY each 2-10 AA call scored the way it did
             pep_df = pd.read_excel(io.BytesIO(result_bytes), sheet_name="Peptides_2to10AA")
             ion_df = pd.read_excel(io.BytesIO(result_bytes), sheet_name="Ion_Evidence")
