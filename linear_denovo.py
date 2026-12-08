@@ -372,6 +372,8 @@ def identify_linear_peptide(
     fdr_alpha: float = 0.05,
     allowed_aa: str | None = None,
     max_compositions: int = 500,
+    tol_ppm: float | None = None,
+    tol_da_floor: float | None = None,
 ) -> list[LinearCandidate]:
     """
     Full de novo identification for one spectrum:
@@ -382,8 +384,15 @@ def identify_linear_peptide(
          matching WineCycloPep's approach) and compute empirical p-values
       5. BH + Storey correction; Hotelling T²/F on the full score matrix
 
+    Tolerances: `tol` (Da) is the PRECURSOR composition-search window.
+    Fragment matching uses the ppm-scaled window of linear_peptide_scoring
+    (`tol_ppm`, `tol_da_floor`; None = that module's defaults).
+
     Returns candidates sorted by q_storey ascending (best first).
     """
+    from linear_peptide_scoring import DEFAULT_TOL_PPM, DEFAULT_TOL_DA_FLOOR
+    frag_tol = {"tol_ppm": DEFAULT_TOL_PPM if tol_ppm is None else tol_ppm,
+                "tol_da_floor": DEFAULT_TOL_DA_FLOOR if tol_da_floor is None else tol_da_floor}
     neutral_mass = precursor_neutral(precursor_mz, charge)
     compositions = compositions_for_linear_mass(
         neutral_mass, n_min=n_min, n_max=n_max, tol=tol, allowed_aa=allowed_aa,
@@ -396,14 +405,14 @@ def identify_linear_peptide(
 
     for comp in compositions:
         for seq in all_permutations_linear(comp, max_perms=max_perms_per_composition):
-            result = score_spectrum_vs_linear(mz_obs, int_obs, seq, tol=tol, charge=1)
+            result = score_spectrum_vs_linear(mz_obs, int_obs, seq, charge=1, **frag_tol)
             if result.get("composite", 0.0) < min_score:
                 continue
             candidates.append({"sequence": seq, **result})
 
             decoys = generate_decoys_linear(seq, n_decoys=n_decoys)
             decoy_scores = np.array([
-                score_spectrum_vs_linear(mz_obs, int_obs, d, tol=tol, charge=1).get("composite", 0.0)
+                score_spectrum_vs_linear(mz_obs, int_obs, d, charge=1, **frag_tol).get("composite", 0.0)
                 for d in decoys
             ])
             candidate_decoy_map[seq] = decoy_scores
